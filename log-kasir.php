@@ -4,46 +4,88 @@ require_login();
 require_cash_session_today();
 
 $user = current_user();
-$pdo = getDbConnection();
+$client = getSupabaseClient();
 
 // -------------------- FILTER --------------------
 $dateFrom = $_GET['dari'] ?? date('Y-m-01');
 $dateTo   = $_GET['sampai'] ?? date('Y-m-d');
 $kasirId  = $_GET['kasir'] ?? '';
 
-$where  = ['cs.tanggal BETWEEN ? AND ?'];
-$params = [$dateFrom, $dateTo];
-
+$sessionQuery = array(
+    'select' => '*',
+    'and' => '(tanggal.gte.' . $dateFrom . ',tanggal.lte.' . $dateTo . ')',
+);
 if ($user['role'] === 'kasir') {
-    $where[] = 'cs.user_id = ?';
-    $params[] = $user['id'];
+    $sessionQuery['user_id'] = 'eq.' . (int)$user['id'];
 } elseif ($kasirId !== '') {
-    $where[] = 'cs.user_id = ?';
-    $params[] = (int) $kasirId;
+    $sessionQuery['user_id'] = 'eq.' . (int)$kasirId;
 }
 
-$whereSql = implode(' AND ', $where);
-
-$sql = "SELECT cs.*, u.name AS kasir_name,
-               COALESCE(COUNT(CASE WHEN t.status='completed' THEN 1 END), 0) AS total_transactions,
-               COALESCE(SUM(CASE WHEN t.status='completed' THEN t.total ELSE 0 END), 0) AS total_sales,
-               COALESCE(SUM(CASE WHEN t.status='completed' AND t.payment_method='Cash' THEN t.total ELSE 0 END), 0) AS cash_sales,
-               COALESCE(SUM(CASE WHEN t.status='completed' AND t.payment_method!='Cash' THEN t.total ELSE 0 END), 0) AS non_cash_sales
-        FROM cash_sessions cs
-        JOIN users u ON u.id = cs.user_id
-        LEFT JOIN transactions t ON t.cash_session_id = cs.id
-        WHERE $whereSql
-        GROUP BY cs.id
-        ORDER BY cs.tanggal DESC, cs.created_at DESC";
-
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$logs = $stmt->fetchAll();
+$logs = supabase_rows($client, 'cash_sessions', $sessionQuery);
+$userNames = array();
+foreach (supabase_rows($client, 'users', array('select' => 'id,name')) as $cashier) {
+    $userNames[(int)$cashier['id']] = $cashier['name'];
+}
+$sessionIds = array_map(function ($session) {
+    return (int)$session['id'];
+}, $logs);
+$transactions = $sessionIds
+    ? supabase_rows($client, 'transactions', array(
+        'select' => 'cash_session_id,status,total,payment_method',
+        'cash_session_id' => 'in.(' . implode(',', $sessionIds) . ')',
+    ))
+    : array();
+$salesBySession = array();
+foreach ($transactions as $transaction) {
+    if ($transaction['status'] !== 'completed') continue;
+    $id = (int)$transaction['cash_session_id'];
+    if (!isset($salesBySession[$id])) {
+        $salesBySession[$id] = array(
+            'total_transactions' => 0,
+            'total_sales' => 0,
+            'cash_sales' => 0,
+            'non_cash_sales' => 0,
+        );
+    }
+    $total = (float)$transaction['total'];
+    $salesBySession[$id]['total_transactions']++;
+    $salesBySession[$id]['total_sales'] += $total;
+    if ($transaction['payment_method'] === 'Cash') {
+        $salesBySession[$id]['cash_sales'] += $total;
+    } else {
+        $salesBySession[$id]['non_cash_sales'] += $total;
+    }
+}
+foreach ($logs as &$log) {
+    $log['kasir_name'] = isset($userNames[(int)$log['user_id']])
+        ? $userNames[(int)$log['user_id']]
+        : '';
+    $totals = isset($salesBySession[(int)$log['id']])
+        ? $salesBySession[(int)$log['id']]
+        : array(
+            'total_transactions' => 0,
+            'total_sales' => 0,
+            'cash_sales' => 0,
+            'non_cash_sales' => 0,
+        );
+    $log = array_merge($log, $totals);
+}
+unset($log);
+usort($logs, function ($a, $b) {
+    $dateComparison = strcmp($b['tanggal'], $a['tanggal']);
+    return $dateComparison !== 0
+        ? $dateComparison
+        : strcmp($b['created_at'], $a['created_at']);
+});
 
 // Daftar kasir untuk filter (admin only)
 $kasirList = [];
 if ($user['role'] === 'admin') {
-    $kasirList = $pdo->query("SELECT id, name FROM users WHERE role = 'kasir' ORDER BY name")->fetchAll();
+    $kasirList = supabase_rows($client, 'users', array(
+        'select' => 'id,name',
+        'role' => 'eq.kasir',
+        'order' => 'name.asc',
+    ));
 }
 
 $pageTitle = 'Log Kasir';

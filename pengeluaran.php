@@ -4,7 +4,7 @@ require_login();
 require_cash_session_today();
 
 $user = current_user();
-$pdo  = getDbConnection();
+$client = getSupabaseClient();
 
 /* ----------------------------------------------------------
    TAMBAH PENGELUARAN
@@ -20,8 +20,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     if (!in_array($kategori, $validKat)) $error = 'Kategori tidak valid.';
     elseif ($nominal <= 0) $error = 'Nominal harus lebih dari 0.';
     else {
-        $pdo->prepare("INSERT INTO expenses (user_id,category,nominal,keterangan,tanggal) VALUES(?,?,?,?,?)")
-            ->execute([$user['id'],$kategori,$nominal,$keterangan?:null,$tanggal]);
+        supabase_insert_one($client, 'expenses', array(
+            'user_id' => (int)$user['id'],
+            'category' => $kategori,
+            'nominal' => $nominal,
+            'keterangan' => $keterangan !== '' ? $keterangan : null,
+            'tanggal' => $tanggal,
+        ));
         $success = 'Pengeluaran berhasil ditambahkan.';
     }
 }
@@ -32,7 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'hapus') {
     if ($user['role'] === 'admin') {
         $id = (int)($_POST['id'] ?? 0);
-        $pdo->prepare("DELETE FROM expenses WHERE id=?")->execute([$id]);
+        $client->delete('expenses', array('id' => 'eq.' . $id), 'return=minimal');
         $success = 'Pengeluaran dihapus.';
     }
 }
@@ -43,22 +48,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 $filterTgl  = $_GET['tgl']  ?? date('Y-m-d');
 $filterKat  = $_GET['kat']  ?? 'all';
 
-$sql = "SELECT e.*, u.name AS user_name FROM expenses e JOIN users u ON u.id=e.user_id WHERE e.tanggal=:tgl";
-$params = [':tgl' => $filterTgl];
-if ($filterKat !== 'all') { $sql .= ' AND e.category=:kat'; $params[':kat'] = $filterKat; }
-$sql .= ' ORDER BY e.created_at DESC';
-$stmt = $pdo->prepare($sql); $stmt->execute($params);
-$rows = $stmt->fetchAll();
+$expenseQuery = array(
+    'select' => '*',
+    'tanggal' => 'eq.' . $filterTgl,
+    'order' => 'created_at.desc',
+);
+if ($filterKat !== 'all') $expenseQuery['category'] = 'eq.' . $filterKat;
+$rows = supabase_rows($client, 'expenses', $expenseQuery);
 
-/* Stat */
-$stmtStat = $pdo->prepare("SELECT COALESCE(SUM(nominal),0) AS hari, (SELECT COALESCE(SUM(nominal),0) FROM expenses WHERE MONTH(tanggal)=MONTH(CURDATE()) AND YEAR(tanggal)=YEAR(CURDATE())) AS bulan FROM expenses WHERE tanggal=:tgl");
-$stmtStat->execute([':tgl'=>$filterTgl]);
-$stat = $stmtStat->fetch();
+$usersById = array();
+foreach (supabase_rows($client, 'users', array('select' => 'id,name')) as $expenseUser) {
+    $usersById[(int)$expenseUser['id']] = $expenseUser['name'];
+}
+foreach ($rows as &$row) {
+    $row['user_name'] = isset($usersById[(int)$row['user_id']])
+        ? $usersById[(int)$row['user_id']]
+        : '';
+}
+unset($row);
 
-/* Ringkasan per kategori hari ini */
-$stmtKat = $pdo->prepare("SELECT category, COALESCE(SUM(nominal),0) AS total FROM expenses WHERE tanggal=:tgl GROUP BY category ORDER BY total DESC");
-$stmtKat->execute([':tgl'=>$filterTgl]);
-$byKat = $stmtKat->fetchAll();
+$dayExpenses = supabase_rows($client, 'expenses', array(
+    'select' => 'category,nominal',
+    'tanggal' => 'eq.' . $filterTgl,
+));
+$monthStart = date('Y-m-01');
+$monthEnd = date('Y-m-t');
+$monthExpenses = supabase_rows($client, 'expenses', array(
+    'select' => 'nominal',
+    'and' => '(tanggal.gte.' . $monthStart . ',tanggal.lte.' . $monthEnd . ')',
+));
+$stat = array('hari' => 0, 'bulan' => 0);
+$byCategory = array();
+foreach ($dayExpenses as $expense) {
+    $amount = (float)$expense['nominal'];
+    $stat['hari'] += $amount;
+    $category = $expense['category'];
+    if (!isset($byCategory[$category])) $byCategory[$category] = 0;
+    $byCategory[$category] += $amount;
+}
+foreach ($monthExpenses as $expense) $stat['bulan'] += (float)$expense['nominal'];
+$byKat = array();
+foreach ($byCategory as $category => $total) {
+    $byKat[] = array('category' => $category, 'total' => $total);
+}
+usort($byKat, function ($a, $b) {
+    return $b['total'] <=> $a['total'];
+});
 
 $kategoriList = ['Bahan Baku','Listrik','Air','Transportasi','Operasional','Gaji','Lainnya'];
 $katColor = ['Bahan Baku'=>'var(--coral, #e85555)','Listrik'=>'var(--warning)','Air'=>'#3b9eff',

@@ -10,7 +10,7 @@ require_login();
 require_cash_session_today();
 
 $user = current_user();
-$pdo  = getDbConnection();
+$client = getSupabaseClient();
 
 /* ----------------------------------------------------------
    EXPORT CSV
@@ -43,81 +43,88 @@ switch ($periode) {
         break;
 }
 
-/* ----------------------------------------------------------
-   HELPER QUERY
-   ---------------------------------------------------------- */
-function qStat($pdo, $from, $to) {
-    $s = $pdo->prepare("
-        SELECT
-            COUNT(*)                                            AS jml_trx,
-            COALESCE(SUM(total),0)                             AS total_penjualan,
-            COALESCE(AVG(total),0)                             AS avg_trx,
-            COALESCE(SUM(discount),0)                          AS total_diskon,
-            COALESCE(SUM(CASE WHEN status='refunded' THEN 1 ELSE 0 END),0) AS jml_refund
-        FROM transactions
-        WHERE DATE(created_at) BETWEEN ? AND ? AND status='completed'");
-    $s->execute([$from,$to]);
-    return $s->fetch();
+$reportTransactions = supabase_rows($client, 'transactions', array_merge(array(
+    'select' => '*',
+), supabase_timestamp_range('created_at', $tglFrom, $tglTo)));
+$completedTransactions = array_values(array_filter($reportTransactions, function ($transaction) {
+    return $transaction['status'] === 'completed';
+}));
+$totalSales = array_sum(array_map(function ($transaction) {
+    return (float)$transaction['total'];
+}, $completedTransactions));
+$totalDiscount = array_sum(array_map(function ($transaction) {
+    return (float)$transaction['discount'];
+}, $completedTransactions));
+$stat = array(
+    'jml_trx' => count($completedTransactions),
+    'total_penjualan' => $totalSales,
+    'avg_trx' => count($completedTransactions) ? $totalSales / count($completedTransactions) : 0,
+    'total_diskon' => $totalDiscount,
+    'jml_refund' => 0,
+);
+
+$completedIds = array_map(function ($transaction) {
+    return (int)$transaction['id'];
+}, $completedTransactions);
+$items = $completedIds
+    ? supabase_rows($client, 'transaction_items', array(
+        'select' => 'transaction_id,product_id,qty,subtotal',
+        'transaction_id' => 'in.(' . implode(',', $completedIds) . ')',
+    ))
+    : array();
+$itemTerjual = array_sum(array_map(function ($item) {
+    return (int)$item['qty'];
+}, $items));
+
+$methodTotals = array();
+$transactionsByDate = array();
+foreach ($completedTransactions as $transaction) {
+    $method = $transaction['payment_method'];
+    $methodKey = $method === null ? '' : $method;
+    if (!isset($methodTotals[$methodKey])) {
+        $methodTotals[$methodKey] = array(
+            'payment_method' => $method,
+            'jml' => 0,
+            'total' => 0,
+        );
+    }
+    $methodTotals[$methodKey]['jml']++;
+    $methodTotals[$methodKey]['total'] += (float)$transaction['total'];
+
+    $day = date('Y-m-d', strtotime($transaction['created_at']));
+    if (!isset($transactionsByDate[$day])) $transactionsByDate[$day] = 0;
+    $transactionsByDate[$day] += (float)$transaction['total'];
+}
+$byMetode = array_values($methodTotals);
+usort($byMetode, function ($a, $b) {
+    return $b['total'] <=> $a['total'];
+});
+$grafikData = array();
+foreach ($transactionsByDate as $date => $total) {
+    $grafikData[] = array('tgl' => $date, 'total' => $total);
 }
 
-function qItemTerjual($pdo, $from, $to) {
-    $s = $pdo->prepare("
-        SELECT COALESCE(SUM(ti.qty),0) FROM transaction_items ti
-        JOIN transactions t ON t.id=ti.transaction_id
-        WHERE DATE(t.created_at) BETWEEN ? AND ? AND t.status='completed'");
-    $s->execute([$from,$to]);
-    return (int)$s->fetchColumn();
+$products = supabase_rows($client, 'products', array('select' => 'id,name,price', 'order' => 'name.asc'));
+$productTotals = array();
+foreach ($items as $item) {
+    $productId = $item['product_id'] === null ? null : (int)$item['product_id'];
+    if ($productId === null) continue;
+    if (!isset($productTotals[$productId])) $productTotals[$productId] = array('qty' => 0, 'omzet' => 0);
+    $productTotals[$productId]['qty'] += (int)$item['qty'];
+    $productTotals[$productId]['omzet'] += (float)$item['subtotal'];
 }
-
-function qByMetode($pdo, $from, $to) {
-    $s = $pdo->prepare("
-        SELECT payment_method, COUNT(*) AS jml, COALESCE(SUM(total),0) AS total
-        FROM transactions
-        WHERE DATE(created_at) BETWEEN ? AND ? AND status='completed'
-        GROUP BY payment_method ORDER BY total DESC");
-    $s->execute([$from,$to]);
-    return $s->fetchAll();
+$seluruhProduk = array();
+foreach ($products as $product) {
+    $totals = isset($productTotals[(int)$product['id']])
+        ? $productTotals[(int)$product['id']]
+        : array('qty' => 0, 'omzet' => 0);
+    $seluruhProduk[] = array(
+        'product_name' => $product['name'],
+        'price' => $product['price'],
+        'total_qty' => $totals['qty'],
+        'total_omzet' => $totals['omzet'],
+    );
 }
-
-/**
- * MENGAMBIL SELURUH PRODUK (bukan hanya yang terlaris)
- * Menggunakan LEFT JOIN agar produk yang belum terjual (qty 0) tetap muncul.
- * Catatan: Sesuaikan nama tabel 'products' dan kolom 'name'/'price' dengan struktur DB Anda.
- */
-function qSeluruhProduk($pdo, $from, $to) {
-    $s = $pdo->prepare("
-        SELECT 
-            p.name AS product_name, 
-            p.price,
-            COALESCE(SUM(CASE WHEN t.status='completed' AND DATE(t.created_at) BETWEEN ? AND ? THEN ti.qty ELSE 0 END), 0) AS total_qty,
-            COALESCE(SUM(CASE WHEN t.status='completed' AND DATE(t.created_at) BETWEEN ? AND ? THEN ti.subtotal ELSE 0 END), 0) AS total_omzet
-        FROM products p
-        LEFT JOIN transaction_items ti ON ti.product_id = p.id
-        LEFT JOIN transactions t ON t.id = ti.transaction_id
-        GROUP BY p.id, p.name, p.price
-        ORDER BY p.name ASC");
-    $s->execute([$from, $to, $from, $to]);
-    return $s->fetchAll();
-}
-
-function qGrafikHarian($pdo, $from, $to) {
-    $s = $pdo->prepare("
-        SELECT DATE(created_at) AS tgl, COALESCE(SUM(total),0) AS total
-        FROM transactions
-        WHERE DATE(created_at) BETWEEN ? AND ? AND status='completed'
-        GROUP BY DATE(created_at) ORDER BY tgl ASC");
-    $s->execute([$from,$to]);
-    return $s->fetchAll();
-}
-
-/* ----------------------------------------------------------
-   EKSEKUSI QUERY
-   ---------------------------------------------------------- */
-$stat           = qStat($pdo, $tglFrom, $tglTo);
-$itemTerjual    = qItemTerjual($pdo, $tglFrom, $tglTo);
-$byMetode       = qByMetode($pdo, $tglFrom, $tglTo);
-$seluruhProduk  = qSeluruhProduk($pdo, $tglFrom, $tglTo); // <-- Diubah
-$grafikData     = qGrafikHarian($pdo, $tglFrom, $tglTo);
 
 /* ----------------------------------------------------------
    EXPORT CSV
@@ -129,13 +136,18 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
     fprintf($out, chr(0xEF).chr(0xBB).chr(0xBF)); // BOM UTF-8
     fputcsv($out, ['ID','Kode Transaksi','Waktu','Kasir','Pelanggan','Metode','Subtotal','Diskon','Total','Status']);
 
-    $rows = $pdo->prepare("
-        SELECT t.id,t.transaction_code,t.created_at,u.name AS kasir,t.customer_name,
-               t.payment_method,t.subtotal,t.discount,t.total,t.status
-        FROM transactions t JOIN users u ON u.id=t.user_id
-        WHERE DATE(t.created_at) BETWEEN ? AND ? AND t.status <> 'draft' ORDER BY t.created_at ASC");
-    $rows->execute([$tglFrom,$tglTo]);
-    foreach ($rows->fetchAll() as $r) {
+    $cashierNames = array();
+    foreach (supabase_rows($client, 'users', array('select' => 'id,name')) as $cashier) {
+        $cashierNames[(int)$cashier['id']] = $cashier['name'];
+    }
+    usort($reportTransactions, function ($a, $b) {
+        return strcmp($a['created_at'], $b['created_at']);
+    });
+    foreach ($reportTransactions as $r) {
+        if ($r['status'] === 'draft') continue;
+        $r['kasir'] = isset($cashierNames[(int)$r['user_id']])
+            ? $cashierNames[(int)$r['user_id']]
+            : '';
         fputcsv($out, [$r['id'],$r['transaction_code'],$r['created_at'],$r['kasir'],
             $r['customer_name']??'-',$r['payment_method'],$r['subtotal'],$r['discount'],$r['total'],$r['status']]);
     }

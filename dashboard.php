@@ -4,100 +4,115 @@ require_login();
 require_cash_session_today();
 
 $user        = current_user();
-$pdo         = getDbConnection();
+$client      = getSupabaseClient();
 $cashSession = get_today_cash_session($user['id']);
 
 /* =============================================================
    DATA BERSAMA (dipakai kedua role)
    ============================================================= */
 $modalAwal = (float)($cashSession['modal_awal'] ?? 0);
+$todayDate = date('Y-m-d');
+$sessionId = (int)($cashSession['id'] ?? 0);
 
-// Statistik hari ini — scope berdasarkan role
+$todayQuery = array('select' => 'id,user_id,cash_session_id,transaction_code,created_at,total,payment_method,status');
 if ($user['role'] === 'kasir') {
-    // Kasir hanya lihat sesinya sendiri
-    $sessionId = $cashSession['id'] ?? 0;
-    $stmtToday = $pdo->prepare("
-        SELECT
-            COALESCE(SUM(CASE WHEN status='completed' THEN total ELSE 0 END),0) AS total_penjualan,
-            COUNT(CASE WHEN status='completed' THEN 1 END)                       AS jml_transaksi
-        FROM transactions WHERE cash_session_id = ?");
-    $stmtToday->execute([$sessionId]);
-
-    $stmtItem = $pdo->prepare("
-        SELECT COALESCE(SUM(ti.qty),0) FROM transaction_items ti
-        JOIN transactions t ON t.id=ti.transaction_id
-        WHERE t.cash_session_id=? AND t.status='completed'");
-    $stmtItem->execute([$sessionId]);
-
-    $stmtExp = $pdo->prepare("
-        SELECT COALESCE(SUM(nominal),0) FROM expenses WHERE user_id=? AND tanggal=CURDATE()");
-    $stmtExp->execute([$user['id']]);
-
-    // Transaksi terbaru kasir ini
-    $stmtRecent = $pdo->prepare("
-        SELECT transaction_code, created_at, total, payment_method, status
-        FROM transactions WHERE cash_session_id=? AND status<>'draft' ORDER BY created_at DESC LIMIT 8");
-    $stmtRecent->execute([$sessionId]);
-
-    // Top produk kasir ini
-    $stmtTop = $pdo->prepare("
-        SELECT ti.product_name, SUM(ti.qty) AS qty, SUM(ti.subtotal) AS omzet
-        FROM transaction_items ti JOIN transactions t ON t.id=ti.transaction_id
-        WHERE t.cash_session_id=? AND t.status='completed'
-        GROUP BY ti.product_name ORDER BY qty DESC LIMIT 5");
-    $stmtTop->execute([$sessionId]);
-
+    $todayQuery['cash_session_id'] = 'eq.' . $sessionId;
 } else {
-    // Admin lihat semua
-    $stmtToday = $pdo->query("
-        SELECT
-            COALESCE(SUM(CASE WHEN status='completed' THEN total ELSE 0 END),0) AS total_penjualan,
-            COUNT(CASE WHEN status='completed' THEN 1 END)                       AS jml_transaksi
-        FROM transactions WHERE DATE(created_at)=CURDATE()");
-
-    $stmtItem = $pdo->query("
-        SELECT COALESCE(SUM(ti.qty),0) FROM transaction_items ti
-        JOIN transactions t ON t.id=ti.transaction_id
-        WHERE DATE(t.created_at)=CURDATE() AND t.status='completed'");
-
-    $stmtExp = $pdo->query("SELECT COALESCE(SUM(nominal),0) FROM expenses WHERE tanggal=CURDATE()");
-
-    $stmtRecent = $pdo->query("
-        SELECT t.transaction_code, t.created_at, t.total, t.payment_method, t.status, u.name AS kasir_name
-        FROM transactions t JOIN users u ON u.id=t.user_id
-        WHERE t.status <> 'draft'
-        ORDER BY t.created_at DESC LIMIT 8");
-
-    $stmtTop = $pdo->query("
-        SELECT ti.product_name, SUM(ti.qty) AS qty, SUM(ti.subtotal) AS omzet
-        FROM transaction_items ti JOIN transactions t ON t.id=ti.transaction_id
-        WHERE DATE(t.created_at)=CURDATE() AND t.status='completed'
-        GROUP BY ti.product_name ORDER BY qty DESC LIMIT 5");
+    $todayQuery = array_merge($todayQuery, supabase_timestamp_range('created_at', $todayDate, $todayDate));
 }
+$todayTransactions = supabase_rows($client, 'transactions', $todayQuery);
+$completedToday = array_values(array_filter($todayTransactions, function ($transaction) {
+    return $transaction['status'] === 'completed';
+}));
+$totalPenjualan = array_sum(array_map(function ($transaction) {
+    return (float)$transaction['total'];
+}, $completedToday));
+$jmlTransaksi = count($completedToday);
 
-$today          = $stmtToday->fetch();
-$totalItem      = (int)$stmtItem->fetchColumn();
-$totalPengeluaran = (float)$stmtExp->fetchColumn();
-$recentTrx      = $stmtRecent->fetchAll();
-$topProds       = $stmtTop->fetchAll();
+$todayExpensesQuery = array('select' => 'nominal', 'tanggal' => 'eq.' . $todayDate);
+if ($user['role'] === 'kasir') $todayExpensesQuery['user_id'] = 'eq.' . (int)$user['id'];
+$todayExpenses = supabase_rows($client, 'expenses', $todayExpensesQuery);
+$totalPengeluaran = array_sum(array_map(function ($expense) {
+    return (float)$expense['nominal'];
+}, $todayExpenses));
 
-$totalPenjualan   = (float)$today['total_penjualan'];
-$jmlTransaksi     = (int)$today['jml_transaksi'];
+$recentQuery = array(
+    'select' => 'transaction_code,created_at,total,payment_method,status,user_id',
+    'status' => 'neq.draft',
+    'order' => 'created_at.desc',
+    'limit' => 8,
+);
+if ($user['role'] === 'kasir') $recentQuery['cash_session_id'] = 'eq.' . $sessionId;
+$recentTrx = $client->select('transactions', $recentQuery);
+$usersById = array();
+if ($user['role'] === 'admin') {
+    foreach (supabase_rows($client, 'users', array('select' => 'id,name')) as $cashier) {
+        $usersById[(int)$cashier['id']] = $cashier['name'];
+    }
+}
+foreach ($recentTrx as &$recent) {
+    if ($user['role'] === 'admin') {
+        $recent['kasir_name'] = isset($usersById[(int)$recent['user_id']])
+            ? $usersById[(int)$recent['user_id']]
+            : '';
+    }
+}
+unset($recent);
+
+$todayTransactionIds = array_map(function ($transaction) {
+    return (int)$transaction['id'];
+}, $completedToday);
+$todayItems = $todayTransactionIds
+    ? supabase_rows($client, 'transaction_items', array(
+        'select' => 'transaction_id,product_name,qty,subtotal',
+        'transaction_id' => 'in.(' . implode(',', $todayTransactionIds) . ')',
+    ))
+    : array();
+$totalItem = 0;
+$topProductTotals = array();
+foreach ($todayItems as $item) {
+    $qty = (int)$item['qty'];
+    $totalItem += $qty;
+    $name = $item['product_name'];
+    if (!isset($topProductTotals[$name])) $topProductTotals[$name] = array('qty' => 0, 'omzet' => 0);
+    $topProductTotals[$name]['qty'] += $qty;
+    $topProductTotals[$name]['omzet'] += (float)$item['subtotal'];
+}
+$topProds = array();
+foreach ($topProductTotals as $name => $totals) {
+    $topProds[] = array('product_name' => $name, 'qty' => $totals['qty'], 'omzet' => $totals['omzet']);
+}
+usort($topProds, function ($a, $b) {
+    return $b['qty'] <=> $a['qty'];
+});
+$topProds = array_slice($topProds, 0, 5);
+
+$today = array('total_penjualan' => $totalPenjualan, 'jml_transaksi' => $jmlTransaksi);
+
 $pendapatanBersih = $totalPenjualan - $totalPengeluaran;
 $kasSekarang      = $modalAwal + $totalPenjualan - $totalPengeluaran;
 
 // Target harian
-$target    = (float)($pdo->query("SELECT target_amount FROM sales_targets WHERE target_type='daily' LIMIT 1")->fetchColumn() ?: 1500000);
+$dailyTarget = supabase_first($client, 'sales_targets', array(
+    'select' => 'target_amount',
+    'target_type' => 'eq.daily',
+));
+$target = (float)(isset($dailyTarget['target_amount']) ? $dailyTarget['target_amount'] : 1500000);
 $targetPct = $target > 0 ? min(100, round($totalPenjualan / $target * 100)) : 0;
 $targetSisa = max(0, $target - $totalPenjualan);
 
 // Grafik 7 hari (admin) / per jam hari ini (kasir)
 if ($user['role'] === 'admin') {
-    $stmt7 = $pdo->query("
-        SELECT DATE(created_at) AS tgl, COALESCE(SUM(total),0) AS total
-        FROM transactions WHERE DATE(created_at)>=DATE_SUB(CURDATE(),INTERVAL 6 DAY) AND status='completed'
-        GROUP BY DATE(created_at) ORDER BY tgl ASC");
-    $raw7 = $stmt7->fetchAll(PDO::FETCH_KEY_PAIR);
+    $chartTransactions = supabase_rows($client, 'transactions', array_merge(array(
+        'select' => 'created_at,total,status',
+        'status' => 'eq.completed',
+    ), supabase_timestamp_range('created_at', date('Y-m-d', strtotime('-6 days')), $todayDate)));
+    $raw7 = array();
+    foreach ($chartTransactions as $transaction) {
+        $day = date('Y-m-d', strtotime($transaction['created_at']));
+        if (!isset($raw7[$day])) $raw7[$day] = 0;
+        $raw7[$day] += (float)$transaction['total'];
+    }
     $chartLabels = []; $chartValues = [];
     for ($i=6;$i>=0;$i--) {
         $d = date('Y-m-d', strtotime("-$i days"));
@@ -106,13 +121,12 @@ if ($user['role'] === 'admin') {
     }
     $chartType = 'bar'; $chartTitle = 'Penjualan 7 Hari Terakhir';
 } else {
-    // Grafik per jam hari ini
-    $stmtJam = $pdo->prepare("
-        SELECT HOUR(created_at) AS jam, COALESCE(SUM(total),0) AS total
-        FROM transactions WHERE cash_session_id=? AND status='completed'
-        GROUP BY HOUR(created_at) ORDER BY jam ASC");
-    $stmtJam->execute([$cashSession['id'] ?? 0]);
-    $rawJam = $stmtJam->fetchAll(PDO::FETCH_KEY_PAIR);
+    $rawJam = array();
+    foreach ($completedToday as $transaction) {
+        $hour = (int)date('H', strtotime($transaction['created_at']));
+        if (!isset($rawJam[$hour])) $rawJam[$hour] = 0;
+        $rawJam[$hour] += (float)$transaction['total'];
+    }
     $chartLabels = []; $chartValues = [];
     $jamBuka = (int)date('H', strtotime($cashSession['created_at'] ?? 'now'));
     $jamNow  = (int)date('H');
@@ -125,10 +139,14 @@ if ($user['role'] === 'admin') {
 
 // Jumlah kasir aktif hari ini (admin only)
 $kasirAktif = $user['role'] === 'admin'
-    ? (int)$pdo->query("SELECT COUNT(*) FROM cash_sessions WHERE tanggal=CURDATE() AND status='open'")->fetchColumn()
+    ? count(supabase_rows($client, 'cash_sessions', array(
+        'select' => 'id',
+        'tanggal' => 'eq.' . $todayDate,
+        'status' => 'eq.open',
+    )))
     : 0;
 
-$store = $pdo->query("SELECT store_name FROM store_settings LIMIT 1")->fetch();
+$store = supabase_first($client, 'store_settings', array('select' => 'store_name'));
 
 function rp($n){ return 'Rp '.number_format((float)$n,0,',','.'); }
 function tglIndo($dt){

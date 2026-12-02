@@ -13,25 +13,6 @@ function discount_today()
     return $dt->format('Y-m-d');
 }
 
-/**
- * Apakah tabel & kolom diskon sudah ada di database?
- * Kalau belum (migrasi tambah_diskon.sql belum dijalankan), fitur diskon
- * dimatikan otomatis dan kasir tetap berjalan normal tanpa error.
- */
-function discount_ready($pdo)
-{
-    static $ready = null;
-    if ($ready !== null) return $ready;
-    try {
-        $t = $pdo->query("SHOW TABLES LIKE 'product_discounts'")->fetch();
-        $c = $pdo->query("SHOW COLUMNS FROM transaction_items LIKE 'discount_amount'")->fetch();
-        $ready = ($t && $c) ? true : false;
-    } catch (Exception $e) {
-        $ready = false;
-    }
-    return $ready;
-}
-
 /** Hitung harga setelah diskon. $disc = array('type'=>..., 'value'=>...) atau null. */
 function discount_apply($price, $disc)
 {
@@ -63,20 +44,19 @@ function discount_label($disc)
  * Semua diskon yang SEDANG berlaku hari ini, dalam bentuk
  * array(product_id => array('type'=>, 'value'=>, 'start_date'=>, 'end_date'=>)).
  */
-function discount_active_map($pdo)
+function discount_active_map($client)
 {
-    if (!discount_ready($pdo)) return array();
     $today = discount_today();
-    $stmt = $pdo->prepare(
-        "SELECT product_id, type, value, start_date, end_date
-         FROM product_discounts
-         WHERE is_active = 1
-           AND (start_date IS NULL OR start_date <= ?)
-           AND (end_date   IS NULL OR end_date   >= ?)"
-    );
-    $stmt->execute(array($today, $today));
     $map = array();
-    foreach ($stmt->fetchAll() as $r) $map[(int)$r['product_id']] = $r;
+    $rows = supabase_rows($client, 'product_discounts', array(
+        'select' => 'product_id,type,value,start_date,end_date',
+        'is_active' => 'eq.1',
+        'or' => '(start_date.is.null,start_date.lte.' . $today . ')',
+    ));
+    foreach ($rows as $r) {
+        if ($r['end_date'] !== null && $r['end_date'] < $today) continue;
+        $map[(int)$r['product_id']] = $r;
+    }
     return $map;
 }
 
@@ -89,7 +69,7 @@ function discount_active_map($pdo)
  *               subtotal (bayar), discount (potongan baris), disc_label.
  * $checkStock = true untuk bayar/simpan draft; false untuk memuat draft.
  */
-function discount_build_lines($pdo, $items, $checkStock = true)
+function discount_build_lines($client, $items, $checkStock = true)
 {
     $ids = array();
     foreach ($items as $it) {
@@ -99,13 +79,15 @@ function discount_build_lines($pdo, $items, $checkStock = true)
     if (empty($ids)) return array('ok' => false, 'msg' => 'Item tidak valid.');
 
     $ids = array_values($ids);
-    $ph  = implode(',', array_fill(0, count($ids), '?'));
-    $stmt = $pdo->prepare("SELECT id, name, price, stock FROM products WHERE id IN($ph) AND status = 1");
-    $stmt->execute($ids);
+    $rows = supabase_rows($client, 'products', array(
+        'select' => 'id,name,price,stock',
+        'id' => 'in.(' . implode(',', $ids) . ')',
+        'status' => 'eq.1',
+    ));
     $prodMap = array();
-    foreach ($stmt->fetchAll() as $p) $prodMap[(int)$p['id']] = $p;
+    foreach ($rows as $p) $prodMap[(int)$p['id']] = $p;
 
-    $discMap = discount_active_map($pdo);
+    $discMap = discount_active_map($client);
 
     $lines = array();
     $gross = 0; $discTotal = 0; $total = 0;
@@ -150,24 +132,22 @@ function discount_build_lines($pdo, $items, $checkStock = true)
  * Simpan baris item ke transaction_items. Bila migrasi diskon sudah dijalankan,
  * harga normal & nominal potongan ikut disimpan; bila belum, format lama dipakai.
  */
-function discount_insert_items($pdo, $trxId, $lines)
+function discount_insert_items($client, $trxId, $lines)
 {
-    if (discount_ready($pdo)) {
-        $st = $pdo->prepare(
-            "INSERT INTO transaction_items
-             (transaction_id, product_id, product_name, price, original_price, qty, subtotal, discount_amount)
-             VALUES (?,?,?,?,?,?,?,?)"
+    $rows = array();
+    foreach ($lines as $d) {
+        $rows[] = array(
+            'transaction_id' => (int)$trxId,
+            'product_id' => $d['id'],
+            'product_name' => $d['name'],
+            'price' => $d['price'],
+            'original_price' => $d['orig_price'],
+            'qty' => $d['qty'],
+            'subtotal' => $d['subtotal'],
+            'discount_amount' => $d['discount'],
         );
-        foreach ($lines as $d) {
-            $st->execute(array($trxId, $d['id'], $d['name'], $d['price'], $d['orig_price'], $d['qty'], $d['subtotal'], $d['discount']));
-        }
-    } else {
-        $st = $pdo->prepare(
-            "INSERT INTO transaction_items (transaction_id, product_id, product_name, price, qty, subtotal)
-             VALUES (?,?,?,?,?,?)"
-        );
-        foreach ($lines as $d) {
-            $st->execute(array($trxId, $d['id'], $d['name'], $d['price'], $d['qty'], $d['subtotal']));
-        }
+    }
+    if ($rows) {
+        $client->insert('transaction_items', $rows, array(), 'return=minimal');
     }
 }

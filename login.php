@@ -17,10 +17,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($username === '' || $password === '') {
         $error = 'Username dan password wajib diisi.';
     } else {
-        $pdo = getDbConnection();
-        $stmt = $pdo->prepare("SELECT id, name, username, password, role, status FROM users WHERE username = ? LIMIT 1");
-        $stmt->execute([$username]);
-        $row = $stmt->fetch();
+        $client = getSupabaseClient();
+        $row = supabase_first($client, 'users', array(
+            'select' => 'id,name,username,password,role,status',
+            'username' => 'eq.' . $username,
+        ));
 
         if (!$row || !password_verify($password, $row['password'])) {
             $error = 'Username atau password salah.';

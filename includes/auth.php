@@ -3,11 +3,36 @@
    KASIR.FIQ — AUTH & SESSION HELPERS (Versi hosting PHP 7.x)
    ============================================================= */
 
-require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/supabase_data.php';
 
 function start_session_safe()
 {
     if (session_status() === PHP_SESSION_NONE) {
+        if (getenv('VERCEL') === '1') {
+            require_once __DIR__ . '/supabase_session_handler.php';
+
+            if (!session_set_save_handler(new SupabaseSessionHandler(), true)) {
+                throw new RuntimeException('Could not configure persistent Supabase sessions.');
+            }
+
+            $forwardedProtocol = isset($_SERVER['HTTP_X_FORWARDED_PROTO'])
+                ? strtolower(trim(explode(',', $_SERVER['HTTP_X_FORWARDED_PROTO'])[0]))
+                : '';
+            $secureCookie = (
+                isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== '' && $_SERVER['HTTPS'] !== 'off'
+            ) || $forwardedProtocol === 'https';
+
+            session_name('KASIRFIQSESSID');
+            session_set_cookie_params(array(
+                'lifetime' => 0,
+                'path' => '/',
+                'secure' => $secureCookie,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ));
+            ini_set('session.use_strict_mode', '1');
+        }
+
         session_start();
     }
 }
@@ -63,11 +88,11 @@ function require_cash_session_today()
 
 function get_today_cash_session($userId)
 {
-    $pdo  = getDbConnection();
-    $stmt = $pdo->prepare(
-        "SELECT * FROM cash_sessions WHERE user_id = ? AND tanggal = CURDATE() AND status = 'open' LIMIT 1"
-    );
-    $stmt->execute(array($userId));
-    $row = $stmt->fetch();
-    return $row ? $row : null;
+    $client = getSupabaseClient();
+    return supabase_first($client, 'cash_sessions', array(
+        'select' => '*',
+        'user_id' => 'eq.' . (int)$userId,
+        'tanggal' => 'eq.' . date('Y-m-d'),
+        'status' => 'eq.open',
+    ));
 }

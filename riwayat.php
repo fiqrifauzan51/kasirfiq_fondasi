@@ -9,7 +9,7 @@ require_login();
 require_cash_session_today();
 
 $user = current_user();
-$pdo  = getDbConnection();
+$client = getSupabaseClient();
 
 /* ----------------------------------------------------------
    AJAX: DETAIL TRANSAKSI
@@ -19,25 +19,25 @@ if (isset($_GET['action']) && $_GET['action'] === 'detail') {
     $id = (int)($_GET['id'] ?? 0);
 
     // Kasir hanya bisa lihat transaksi sesi kasnya hari ini
-    $where = $user['role'] === 'admin'
-        ? "WHERE t.id = ?"
-        : "WHERE t.id = ? AND t.user_id = ?";
-    $params = $user['role'] === 'admin' ? [$id] : [$id, $user['id']];
-
-    $stmt = $pdo->prepare("
-        SELECT t.*, u.name AS kasir_name,
-               ss.store_name, ss.address, ss.phone, ss.receipt_footer
-        FROM transactions t
-        JOIN users u ON u.id = t.user_id
-        LEFT JOIN store_settings ss ON ss.id = 1
-        $where LIMIT 1");
-    $stmt->execute($params);
-    $trx = $stmt->fetch();
+    $detailQuery = array('select' => '*', 'id' => 'eq.' . $id);
+    if ($user['role'] !== 'admin') $detailQuery['user_id'] = 'eq.' . (int)$user['id'];
+    $trx = supabase_first($client, 'transactions', $detailQuery);
     if (!$trx) { echo json_encode(['ok'=>false,'msg'=>'Transaksi tidak ditemukan.']); exit; }
 
-    $si = $pdo->prepare("SELECT * FROM transaction_items WHERE transaction_id = ?");
-    $si->execute([$id]);
-    $trx['items'] = $si->fetchAll();
+    $cashier = supabase_first($client, 'users', array(
+        'select' => 'name',
+        'id' => 'eq.' . (int)$trx['user_id'],
+    ));
+    $store = supabase_first($client, 'store_settings', array(
+        'select' => 'store_name,address,phone,receipt_footer',
+        'id' => 'eq.1',
+    ));
+    $trx['kasir_name'] = $cashier ? $cashier['name'] : '';
+    if ($store) $trx = array_merge($trx, $store);
+    $trx['items'] = supabase_rows($client, 'transaction_items', array(
+        'select' => '*',
+        'transaction_id' => 'eq.' . $id,
+    ));
     $trx['ok'] = true;
     echo json_encode($trx, JSON_UNESCAPED_UNICODE);
     exit;
@@ -52,31 +52,14 @@ if (isset($_GET['action']) && $_GET['action'] === 'refund' && $_SERVER['REQUEST_
     $id = (int)(json_decode(file_get_contents('php://input'),true)['id'] ?? 0);
 
     // <--- PERUBAHAN UNTUK KASIR: ambil transaksi, cek kepemilikan
-    $stmt = $pdo->prepare("SELECT * FROM transactions WHERE id=? AND status='completed'");
-    $stmt->execute([$id]);
-    $trx = $stmt->fetch();
-    if (!$trx) { echo json_encode(['ok'=>false,'msg'=>'Transaksi tidak ditemukan atau sudah direfund.']); exit; }
-
-    // Jika bukan admin, pastikan kasir hanya refund transaksi miliknya sendiri
-    if ($user['role'] !== 'admin' && $trx['user_id'] != $user['id']) {
-        echo json_encode(['ok'=>false,'msg'=>'Anda tidak berhak membatalkan transaksi ini.']);
-        exit;
-    }
-
-    $pdo->beginTransaction();
     try {
-        // Kembalikan stok
-        $items = $pdo->prepare("SELECT product_id, qty FROM transaction_items WHERE transaction_id=?");
-        $items->execute([$id]);
-        $upd = $pdo->prepare("UPDATE products SET stock=stock+? WHERE id=?");
-        foreach ($items->fetchAll() as $it) {
-            if ($it['product_id']) $upd->execute([$it['qty'], $it['product_id']]);
-        }
-        $pdo->prepare("UPDATE transactions SET status='refunded' WHERE id=?")->execute([$id]);
-        $pdo->commit();
+        $client->rpc('refund_pos_transaction', array(
+            'p_transaction_id' => $id,
+            'p_user_id' => (int)$user['id'],
+            'p_is_admin' => $user['role'] === 'admin',
+        ));
         echo json_encode(['ok'=>true]);
     } catch (\Throwable $e) {
-        $pdo->rollBack();
         echo json_encode(['ok'=>false,'msg'=>$e->getMessage()]);
     }
     exit;
@@ -91,52 +74,42 @@ $filterStatus = $_GET['status'] ?? 'all';
 $filterSearch = trim($_GET['q'] ?? '');
 
 // Batasan: kasir hanya lihat transaksinya sendiri
-$whereUser = "AND t.status <> 'draft' " . ($user['role'] === 'admin' ? '' : 'AND t.user_id = :uid');
+$transactionQuery = array_merge(array(
+    'select' => 'id,transaction_code,created_at,total,payment_method,status,customer_name,cash_received,change_amount,discount,tax,user_id',
+    'status' => 'neq.draft',
+    'order' => 'created_at.desc',
+), supabase_timestamp_range('created_at', $filterTgl, $filterTgl));
+if ($user['role'] !== 'admin') $transactionQuery['user_id'] = 'eq.' . (int)$user['id'];
+$dayTransactions = supabase_rows($client, 'transactions', $transactionQuery);
 
-// <--- PERUBAHAN UNTUK KASIR: tambahkan t.user_id ke SELECT
-$sql = "SELECT t.id, t.transaction_code, t.created_at, t.total,
-               t.payment_method, t.status, t.customer_name,
-               t.cash_received, t.change_amount, t.discount, t.tax,
-               u.name AS kasir_name,
-               t.user_id  -- <--- tambahkan ini
-        FROM transactions t
-        JOIN users u ON u.id = t.user_id
-        WHERE DATE(t.created_at) = :tgl
-        $whereUser";
-
-$params = [':tgl' => $filterTgl];
-if ($user['role'] !== 'admin') $params[':uid'] = $user['id'];
-
-if ($filterMetode !== 'all') {
-    $sql .= " AND t.payment_method = :metode";
-    $params[':metode'] = $filterMetode;
+$cashierNames = array();
+foreach (supabase_rows($client, 'users', array('select' => 'id,name')) as $cashier) {
+    $cashierNames[(int)$cashier['id']] = $cashier['name'];
 }
-if ($filterStatus !== 'all') {
-    $sql .= " AND t.status = :status";
-    $params[':status'] = $filterStatus;
+foreach ($dayTransactions as &$transaction) {
+    $transaction['kasir_name'] = isset($cashierNames[(int)$transaction['user_id']])
+        ? $cashierNames[(int)$transaction['user_id']]
+        : '';
 }
-if ($filterSearch !== '') {
-    $sql .= " AND (t.transaction_code LIKE :q OR t.customer_name LIKE :q2)";
-    $params[':q']  = '%'.$filterSearch.'%';
-    $params[':q2'] = '%'.$filterSearch.'%';
-}
+unset($transaction);
 
-$sql .= " ORDER BY t.created_at DESC";
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$rows = $stmt->fetchAll();
+$rows = array_values(array_filter($dayTransactions, function ($transaction) use ($filterMetode, $filterStatus, $filterSearch) {
+    if ($filterMetode !== 'all' && $transaction['payment_method'] !== $filterMetode) return false;
+    if ($filterStatus !== 'all' && $transaction['status'] !== $filterStatus) return false;
+    if ($filterSearch !== ''
+        && stripos($transaction['transaction_code'], $filterSearch) === false
+        && stripos((string)$transaction['customer_name'], $filterSearch) === false) {
+        return false;
+    }
+    return true;
+}));
 
 /* Statistik ringkas */
-$stmtStat = $pdo->prepare("
-    SELECT
-        COUNT(*) AS jml,
-        COALESCE(SUM(CASE WHEN status='completed' THEN total ELSE 0 END),0) AS total_completed,
-        COALESCE(SUM(CASE WHEN status='refunded' THEN 1 ELSE 0 END),0) AS jml_refund
-    FROM transactions t WHERE DATE(t.created_at)=:tgl $whereUser");
-$statParams = [':tgl'=>$filterTgl];
-if ($user['role'] !== 'admin') $statParams[':uid'] = $user['id'];
-$stmtStat->execute($statParams);
-$stat = $stmtStat->fetch();
+$stat = array('jml' => count($dayTransactions), 'total_completed' => 0, 'jml_refund' => 0);
+foreach ($dayTransactions as $transaction) {
+    if ($transaction['status'] === 'completed') $stat['total_completed'] += (float)$transaction['total'];
+    if ($transaction['status'] === 'refunded') $stat['jml_refund']++;
+}
 
 $pageTitle  = 'Riwayat Transaksi';
 $pageSubtitle = 'Semua transaksi berdasarkan tanggal';

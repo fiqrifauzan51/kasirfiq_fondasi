@@ -1,0 +1,13 @@
+.git
+.github
+.vscode
+config/supabase.local.php
+config/supabase.local.php.example
+config/database.php
+scripts
+*.sql
+*.md
+.env
+.env.*
+Dockerfile*
+.dockerignore

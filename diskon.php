@@ -10,8 +10,7 @@ require_once __DIR__ . '/includes/discount.php';
 require_role('admin');
 
 $user  = current_user();
-$pdo   = getDbConnection();
-$ready = discount_ready($pdo);
+$client = getSupabaseClient();
 
 if (empty($_SESSION['csrf_diskon'])) {
     $_SESSION['csrf_diskon'] = bin2hex(random_bytes(16));
@@ -36,23 +35,26 @@ if (isset($_GET['action']) && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($raw['csrf']) || !hash_equals($csrf, (string)$raw['csrf'])) {
         json_out(array('ok' => false, 'msg' => 'Sesi kedaluwarsa. Muat ulang halaman lalu coba lagi.'));
     }
-    if (!$ready) json_out(array('ok' => false, 'msg' => 'Migrasi database belum dijalankan (tambah_diskon.sql).'));
-
     $pid = isset($raw['product_id']) ? (int)$raw['product_id'] : 0;
-    $stmt = $pdo->prepare("SELECT id, name, price FROM products WHERE id = ?");
-    $stmt->execute(array($pid));
-    $prod = $stmt->fetch();
+    $prod = supabase_first($client, 'products', array(
+        'select' => 'id,name,price',
+        'id' => 'eq.' . $pid,
+    ));
     if (!$prod) json_out(array('ok' => false, 'msg' => 'Menu tidak ditemukan.'));
 
     if ($_GET['action'] === 'hapus') {
-        $pdo->prepare("DELETE FROM product_discounts WHERE product_id = ?")->execute(array($pid));
+        $client->delete('product_discounts', array('product_id' => 'eq.' . $pid), 'return=minimal');
         json_out(array('ok' => true));
     }
 
     if ($_GET['action'] === 'toggle') {
         $on = !empty($raw['is_active']) ? 1 : 0;
-        $st = $pdo->prepare("UPDATE product_discounts SET is_active = ? WHERE product_id = ?");
-        $st->execute(array($on, $pid));
+        $client->update(
+            'product_discounts',
+            array('product_id' => 'eq.' . $pid),
+            array('is_active' => $on, 'updated_at' => date('c')),
+            'return=minimal'
+        );
         json_out(array('ok' => true));
     }
 
@@ -77,14 +79,16 @@ if (isset($_GET['action']) && $_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($value >= $price) json_out(array('ok' => false, 'msg' => 'Nominal diskon harus lebih kecil dari harga menu (Rp ' . number_format($price, 0, ',', '.') . ').'));
         }
 
-        $st = $pdo->prepare(
-            "INSERT INTO product_discounts (product_id, type, value, start_date, end_date, is_active, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE type = VALUES(type), value = VALUES(value),
-               start_date = VALUES(start_date), end_date = VALUES(end_date),
-               is_active = VALUES(is_active), created_by = VALUES(created_by)"
-        );
-        $st->execute(array($pid, $type, $value, $start, $end, $on, $user['id']));
+        supabase_upsert_one($client, 'product_discounts', array(
+            'product_id' => $pid,
+            'type' => $type,
+            'value' => $value,
+            'start_date' => $start,
+            'end_date' => $end,
+            'is_active' => $on,
+            'created_by' => (int)$user['id'],
+            'updated_at' => date('c'),
+        ), 'product_id');
         json_out(array('ok' => true));
     }
 
@@ -99,24 +103,44 @@ $katF   = isset($_GET['kat']) ? (int)$_GET['kat'] : 0;
 $statF  = isset($_GET['status']) ? $_GET['status'] : 'all';
 $today  = discount_today();
 
-$categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll();
+$categories = supabase_rows($client, 'categories', array('select' => 'id,name', 'order' => 'name.asc'));
+$categoryNames = array();
+foreach ($categories as $category) $categoryNames[(int)$category['id']] = $category['name'];
 
-$sql = "SELECT p.id, p.name, p.price, p.category_id, c.name AS cat_name";
-if ($ready) {
-    $sql .= ", d.type AS d_type, d.value AS d_value, d.start_date, d.end_date, d.is_active AS d_active";
-} else {
-    $sql .= ", NULL AS d_type, NULL AS d_value, NULL AS start_date, NULL AS end_date, NULL AS d_active";
+$rows = supabase_rows($client, 'products', array(
+    'select' => 'id,name,price,category_id',
+    'status' => 'eq.1',
+));
+$discountRows = supabase_rows($client, 'product_discounts', array(
+    'select' => 'product_id,type,value,start_date,end_date,is_active',
+));
+$discountsByProduct = array();
+foreach ($discountRows as $discountRow) {
+    $discountsByProduct[(int)$discountRow['product_id']] = $discountRow;
 }
-$sql .= " FROM products p LEFT JOIN categories c ON c.id = p.category_id";
-if ($ready) $sql .= " LEFT JOIN product_discounts d ON d.product_id = p.id";
-$sql .= " WHERE p.status = 1";
-$params = array();
-if ($q !== '')  { $sql .= " AND p.name LIKE ?"; $params[] = '%' . $q . '%'; }
-if ($katF > 0)  { $sql .= " AND p.category_id = ?"; $params[] = $katF; }
-$sql .= " ORDER BY c.name, p.name";
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$rows = $stmt->fetchAll();
+
+$rows = array_values(array_filter($rows, function ($row) use ($q, $katF) {
+    return ($q === '' || stripos($row['name'], $q) !== false)
+        && ($katF <= 0 || (int)$row['category_id'] === $katF);
+}));
+foreach ($rows as &$row) {
+    $row['cat_name'] = isset($categoryNames[(int)$row['category_id']])
+        ? $categoryNames[(int)$row['category_id']]
+        : '';
+    $discount = isset($discountsByProduct[(int)$row['id']])
+        ? $discountsByProduct[(int)$row['id']]
+        : array();
+    $row['d_type'] = isset($discount['type']) ? $discount['type'] : null;
+    $row['d_value'] = isset($discount['value']) ? $discount['value'] : null;
+    $row['start_date'] = isset($discount['start_date']) ? $discount['start_date'] : null;
+    $row['end_date'] = isset($discount['end_date']) ? $discount['end_date'] : null;
+    $row['d_active'] = isset($discount['is_active']) ? $discount['is_active'] : null;
+}
+unset($row);
+usort($rows, function ($a, $b) {
+    $categoryComparison = strcasecmp($a['cat_name'], $b['cat_name']);
+    return $categoryComparison !== 0 ? $categoryComparison : strcasecmp($a['name'], $b['name']);
+});
 
 $cnt = array('live' => 0, 'scheduled' => 0, 'expired' => 0, 'off' => 0);
 $list = array();
@@ -232,15 +256,6 @@ function tgl_pendek($d) { return $d ? date('d/m/Y', strtotime($d)) : null; }
     <?php include __DIR__ . '/includes/header.php'; ?>
     <div class="page-body">
 
-<?php if (!$ready): ?>
-      <div class="notice warn">
-        <b>Fitur diskon belum aktif di database.</b><br>
-        Jalankan file <code>tambah_diskon.sql</code> satu kali di phpMyAdmin
-        (pilih database → tab <b>SQL</b> → paste isinya → <b>Go</b>), lalu muat ulang halaman ini.
-        Selama itu belum dilakukan, kasir tetap bisa bertransaksi seperti biasa tanpa diskon.
-      </div>
-<?php endif; ?>
-
       <div class="stat-trio">
         <div class="stat-mini"><div class="lbl">Sedang berlaku</div><div class="val" style="color:var(--success);"><?= $cnt['live'] ?></div></div>
         <div class="stat-mini"><div class="lbl">Terjadwal</div><div class="val" style="color:var(--primary-dark);"><?= $cnt['scheduled'] ?></div></div>
@@ -311,7 +326,7 @@ function tgl_pendek($d) { return $d ? date('d/m/Y', strtotime($d)) : null; }
               </td>
               <td>
                 <div class="tbl-actions">
-                  <button class="btn-sm main btn-atur" <?= $ready ? '' : 'disabled' ?>
+                  <button class="btn-sm main btn-atur"
                     data-id="<?= (int)$r['id'] ?>"
                     data-name="<?= htmlspecialchars($r['name'], ENT_QUOTES) ?>"
                     data-price="<?= (float)$r['price'] ?>"

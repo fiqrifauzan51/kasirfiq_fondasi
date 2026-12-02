@@ -4,11 +4,13 @@ require_login();
 require_role('kasir');
 
 $user = current_user();
-$pdo  = getDbConnection();
+$client = getSupabaseClient();
 
-$stmtSession = $pdo->prepare("SELECT * FROM cash_sessions WHERE user_id = ? AND tanggal = CURDATE()");
-$stmtSession->execute([$user['id']]);
-$cashSession = $stmtSession->fetch();
+$cashSession = supabase_first($client, 'cash_sessions', array(
+    'select' => '*',
+    'user_id' => 'eq.' . (int)$user['id'],
+    'tanggal' => 'eq.' . date('Y-m-d'),
+));
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'tutup_kasir') {
     if (!$cashSession) {
@@ -22,8 +24,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         if ($uang_akhir > 0) $catatanFull .= 'Uang fisik: Rp ' . number_format($uang_akhir, 0, ',', '.');
         if ($catatan_tutup !== '') $catatanFull .= ($catatanFull ? ' — ' : '') . $catatan_tutup;
 
-        $stmtClose = $pdo->prepare("UPDATE cash_sessions SET status='closed', closed_at=NOW(), catatan=CONCAT(IFNULL(catatan,''), IF(catatan IS NULL OR catatan='','', ' | '), ?) WHERE id=?");
-        $stmtClose->execute([$catatanFull, $cashSession['id']]);
+        $existingNote = trim((string)($cashSession['catatan'] ?? ''));
+        $newNote = $existingNote === ''
+            ? $catatanFull
+            : ($catatanFull === '' ? $existingNote : $existingNote . ' | ' . $catatanFull);
+        $client->update(
+            'cash_sessions',
+            array('id' => 'eq.' . (int)$cashSession['id']),
+            array(
+                'status' => 'closed',
+                'closed_at' => date('c'),
+                'catatan' => $newNote,
+            ),
+            'return=minimal'
+        );
         unset($_SESSION['cash_session']);
         header('Location: tutup-kasir.php?done=1&sid=' . $cashSession['id']);
         exit;
@@ -32,33 +46,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
 $doneSesi = null;
 if (isset($_GET['done'], $_GET['sid'])) {
-    $stmtDone = $pdo->prepare("SELECT * FROM cash_sessions WHERE id = ? AND user_id = ?");
-    $stmtDone->execute([(int)$_GET['sid'], $user['id']]);
-    $doneSesi = $stmtDone->fetch();
+    $doneSesi = supabase_first($client, 'cash_sessions', array(
+        'select' => '*',
+        'id' => 'eq.' . (int)$_GET['sid'],
+        'user_id' => 'eq.' . (int)$user['id'],
+    ));
 }
 
 $stats = ['total_penjualan'=>0,'jumlah_transaksi'=>0,'total_item_terjual'=>0,'total_pengeluaran'=>0];
 $displaySession = $doneSesi ?? $cashSession;
 
-function getStats($pdo, $sessionId, $userId, $tanggal=null) {
+function getStats($client, $sessionId, $userId, $tanggal=null) {
     $s = ['total_penjualan'=>0,'jumlah_transaksi'=>0,'total_item_terjual'=>0,'total_pengeluaran'=>0];
-    $r = $pdo->prepare("SELECT COALESCE(SUM(total),0) AS tp, COUNT(*) AS jt FROM transactions WHERE cash_session_id=? AND status='completed'");
-    $r->execute([$sessionId]);
-    $row = $r->fetch();
-    $s['total_penjualan']  = (float)$row['tp'];
-    $s['jumlah_transaksi'] = (int)$row['jt'];
-    $r2 = $pdo->prepare("SELECT COALESCE(SUM(ti.qty),0) FROM transaction_items ti JOIN transactions t ON t.id=ti.transaction_id WHERE t.cash_session_id=? AND t.status='completed'");
-    $r2->execute([$sessionId]);
-    $s['total_item_terjual'] = (int)$r2->fetchColumn();
+    $transactions = supabase_rows($client, 'transactions', array(
+        'select' => 'id,total',
+        'cash_session_id' => 'eq.' . (int)$sessionId,
+        'status' => 'eq.completed',
+    ));
+    $s['total_penjualan'] = array_sum(array_map(function ($transaction) {
+        return (float)$transaction['total'];
+    }, $transactions));
+    $s['jumlah_transaksi'] = count($transactions);
+    $transactionIds = array_map(function ($transaction) {
+        return (int)$transaction['id'];
+    }, $transactions);
+    if ($transactionIds) {
+        $items = supabase_rows($client, 'transaction_items', array(
+            'select' => 'qty',
+            'transaction_id' => 'in.(' . implode(',', $transactionIds) . ')',
+        ));
+        $s['total_item_terjual'] = array_sum(array_map(function ($item) {
+            return (int)$item['qty'];
+        }, $items));
+    }
     $tanggal = $tanggal ?? date('Y-m-d');
-    $r3 = $pdo->prepare("SELECT COALESCE(SUM(nominal),0) FROM expenses WHERE user_id=? AND tanggal=?");
-    $r3->execute([$userId, $tanggal]);
-    $s['total_pengeluaran'] = (float)$r3->fetchColumn();
+    $expenses = supabase_rows($client, 'expenses', array(
+        'select' => 'nominal',
+        'user_id' => 'eq.' . (int)$userId,
+        'tanggal' => 'eq.' . $tanggal,
+    ));
+    $s['total_pengeluaran'] = array_sum(array_map(function ($expense) {
+        return (float)$expense['nominal'];
+    }, $expenses));
     return $s;
 }
 
 if ($displaySession) {
-    $stats = getStats($pdo, $displaySession['id'], $user['id'], $displaySession['tanggal']);
+    $stats = getStats($client, $displaySession['id'], $user['id'], $displaySession['tanggal']);
 }
 
 $modal       = $displaySession ? (float)$displaySession['modal_awal'] : 0;
@@ -68,9 +102,11 @@ $kas_akhir   = $modal + $penjualan - $pengeluaran;
 $isClosed    = $displaySession && $displaySession['status'] === 'closed';
 $isDoneView  = isset($_GET['done']);
 
-$stmtPendingDrafts = $pdo->prepare("SELECT COUNT(*) FROM transactions WHERE user_id=? AND status='draft'");
-$stmtPendingDrafts->execute([$user['id']]);
-$pendingDrafts = (int)$stmtPendingDrafts->fetchColumn();
+$pendingDrafts = count(supabase_rows($client, 'transactions', array(
+    'select' => 'id',
+    'user_id' => 'eq.' . (int)$user['id'],
+    'status' => 'eq.draft',
+)));
 
 $pageTitle    = 'Tutup Kasir';
 $pageSubtitle = 'Ringkasan sesi kas hari ini';

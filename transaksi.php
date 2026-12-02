@@ -10,23 +10,9 @@ require_login();
 require_cash_session_today();
 
 $user        = current_user();
-$pdo         = getDbConnection();
+$client      = getSupabaseClient();
 $cashSession = $_SESSION['cash_session']
                ?? get_today_cash_session($user['id']);
-
-/* Kode transaksi berikutnya: ambil nomor urut TERTINGGI yang sudah ada lalu +1.
-   (Sebelumnya memakai COUNT(*)+1, yang bisa menghasilkan kode kembar setelah
-   ada baris yang dihapus, mis. saat draft dihapus, sehingga pembayaran gagal.) */
-function next_trx_code($pdo, $isDraft)
-{
-    $prefix  = $isDraft ? 'KF-DRAFT-' : 'KF-';
-    $pattern = $isDraft ? 'KF-DRAFT-______-%' : 'KF-______-%';
-    $st = $pdo->prepare("SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(transaction_code,'-',-1) AS UNSIGNED)),0)
-                         FROM transactions WHERE transaction_code LIKE ?");
-    $st->execute(array($pattern));
-    $max = (int)$st->fetchColumn();
-    return $prefix . date('ymd') . '-' . str_pad($max + 1, 4, '0', STR_PAD_LEFT);
-}
 
 /* ----------------------------------------------------------
    AJAX: PROSES TRANSAKSI (BAYAR)
@@ -51,7 +37,7 @@ if (
         exit;
     }
 
-    $calc = discount_build_lines($pdo, $items, true);
+    $calc = discount_build_lines($client, $items, true);
     if (!$calc['ok']) { echo json_encode(['ok'=>false,'msg'=>$calc['msg']]); exit; }
     $detail   = $calc['lines'];
     $gross    = $calc['gross'];
@@ -64,51 +50,29 @@ if (
     }
     $kembalian = $metode === 'Cash' ? ($cash - $total) : 0;
 
-    if ($draft_id > 0) {
-        $stmt = $pdo->prepare("SELECT transaction_code FROM transactions WHERE id=? AND user_id=? AND status='draft'");
-        $stmt->execute([$draft_id, $user['id']]);
-        $draft = $stmt->fetch();
-        if (!$draft) {
-            echo json_encode(['ok'=>false,'msg'=>'Draft tidak ditemukan atau bukan milik Anda.']);
-            exit;
-        }
-        $kode = $draft['transaction_code'];
-        $pdo->prepare("DELETE FROM transaction_items WHERE transaction_id=?")->execute([$draft_id]);
-        $trxId = $draft_id;
-    } else {
-        $kode  = next_trx_code($pdo, false);
-        $trxId = null;
-    }
-
-    $pdo->beginTransaction();
     try {
         $cashSessId = $cashSession['id'] ?? null;
-        if ($draft_id > 0) {
-            $s = $pdo->prepare("UPDATE transactions SET 
-                cash_session_id=?, user_id=?, customer_name=?, subtotal=?, discount=?, total=?,
-                payment_method=?, cash_received=?, change_amount=?, status='completed'
-                WHERE id=?");
-            $s->execute([$cashSessId, $user['id'], $nama?:null, $gross, $discount, $total,
-                         $metode, $metode==='Cash'?$cash:null, $metode==='Cash'?$kembalian:null, $draft_id]);
-            $trxId = $draft_id;
-        } else {
-            $s = $pdo->prepare("INSERT INTO transactions
-                (transaction_code,cash_session_id,user_id,customer_name,subtotal,discount,tax,total,
-                 payment_method,cash_received,change_amount,status)
-                VALUES(?,?,?,?,?,?,0,?,?,?,?,'completed')");
-            $s->execute([$kode,$cashSessId,$user['id'],$nama?:null,$gross,$discount,$total,
-                         $metode,$metode==='Cash'?$cash:null,$metode==='Cash'?$kembalian:null]);
-            $trxId = (int)$pdo->lastInsertId();
-        }
-
-        discount_insert_items($pdo, $trxId, $detail);
-        $ss = $pdo->prepare("UPDATE products SET stock=stock-? WHERE id=?");
-        foreach ($detail as $d) {
-            $ss->execute([$d['qty'],$d['id']]);
-        }
-        $pdo->commit();
-
-        $store = $pdo->query("SELECT store_name,address,phone,receipt_footer FROM store_settings LIMIT 1")->fetch();
+        $result = $client->rpc('complete_pos_transaction', array(
+            'p_transaction' => array(
+                'cash_session_id' => $cashSessId,
+                'user_id' => (int)$user['id'],
+                'customer_name' => $nama !== '' ? $nama : null,
+                'subtotal' => $gross,
+                'discount' => $discount,
+                'total' => $total,
+                'payment_method' => $metode,
+                'cash_received' => $metode === 'Cash' ? $cash : null,
+                'change_amount' => $metode === 'Cash' ? $kembalian : null,
+            ),
+            'p_items' => $detail,
+            'p_draft_id' => $draft_id > 0 ? $draft_id : null,
+        ));
+        $trxId = (int)$result['id'];
+        $kode = $result['transaction_code'];
+        $store = supabase_first($client, 'store_settings', array(
+            'select' => 'store_name,address,phone,receipt_footer',
+            'id' => 'eq.1',
+        ));
 
         echo json_encode([
             'ok'   => true,
@@ -128,7 +92,6 @@ if (
             ]
         ]);
     } catch (\Throwable $e) {
-        $pdo->rollBack();
         echo json_encode(['ok'=>false,'msg'=>'Gagal menyimpan: '.$e->getMessage()]);
     }
     exit;
@@ -149,31 +112,33 @@ if (isset($_GET['action']) && $_GET['action'] === 'simpan_draft' && $_SERVER['RE
         exit;
     }
 
-    $calc = discount_build_lines($pdo, $items, true);
+    $calc = discount_build_lines($client, $items, true);
     if (!$calc['ok']) { echo json_encode(['ok'=>false,'msg'=>$calc['msg']]); exit; }
     $detail   = $calc['lines'];
     $gross    = $calc['gross'];
     $discount = $calc['discount'];
     $total    = $calc['total'];
 
-    $kode  = next_trx_code($pdo, true);
-
-    $pdo->beginTransaction();
     try {
         $cashSessId = $cashSession['id'] ?? null;
-        $s = $pdo->prepare("INSERT INTO transactions
-            (transaction_code,cash_session_id,user_id,customer_name,subtotal,discount,tax,total,
-             payment_method,status)
-            VALUES(?,?,?,?,?,?,0,?,NULL,'draft')");
-        $s->execute([$kode,$cashSessId,$user['id'],$nama?:null,$gross,$discount,$total]);
-        $trxId = (int)$pdo->lastInsertId();
+        $result = $client->rpc('save_pos_draft', array(
+            'p_transaction' => array(
+                'cash_session_id' => $cashSessId,
+                'user_id' => (int)$user['id'],
+                'customer_name' => $nama !== '' ? $nama : null,
+                'subtotal' => $gross,
+                'discount' => $discount,
+                'total' => $total,
+            ),
+            'p_items' => $detail,
+        ));
 
-        discount_insert_items($pdo, $trxId, $detail);
-        $pdo->commit();
-
-        echo json_encode(['ok'=>true, 'draft_id'=>$trxId, 'kode'=>$kode]);
+        echo json_encode(array(
+            'ok' => true,
+            'draft_id' => (int)$result['id'],
+            'kode' => $result['transaction_code'],
+        ));
     } catch (\Throwable $e) {
-        $pdo->rollBack();
         echo json_encode(['ok'=>false,'msg'=>'Gagal menyimpan draft: '.$e->getMessage()]);
     }
     exit;
@@ -190,24 +155,28 @@ if (isset($_GET['action']) && $_GET['action'] === 'load_draft') {
         exit;
     }
 
-    $stmt = $pdo->prepare("SELECT id, transaction_code, customer_name, total FROM transactions 
-                           WHERE id=? AND user_id=? AND status='draft'");
-    $stmt->execute([$draft_id, $user['id']]);
-    $trx = $stmt->fetch();
+    $trx = supabase_first($client, 'transactions', array(
+        'select' => 'id,transaction_code,customer_name,total',
+        'id' => 'eq.' . $draft_id,
+        'user_id' => 'eq.' . (int)$user['id'],
+        'status' => 'eq.draft',
+    ));
     if (!$trx) {
         echo json_encode(['ok'=>false,'msg'=>'Draft tidak ditemukan atau sudah dibayar.']);
         exit;
     }
 
-    $rowsStmt = $pdo->prepare("SELECT product_id, qty FROM transaction_items WHERE transaction_id=?");
-    $rowsStmt->execute([$draft_id]);
+    $draftItems = supabase_rows($client, 'transaction_items', array(
+        'select' => 'product_id,qty',
+        'transaction_id' => 'eq.' . $draft_id,
+    ));
     $reqItems = [];
-    foreach ($rowsStmt->fetchAll() as $it) {
+    foreach ($draftItems as $it) {
         $reqItems[] = ['id' => (int)$it['product_id'], 'qty' => (int)$it['qty']];
     }
 
     // Harga dihitung ulang dengan diskon yang berlaku SEKARANG (bukan harga saat draft dibuat)
-    $calc = discount_build_lines($pdo, $reqItems, false);
+    $calc = discount_build_lines($client, $reqItems, false);
     if (!$calc['ok']) {
         echo json_encode(['ok'=>false,'msg'=>'Menu pada draft ini sudah tidak tersedia.']);
         exit;
@@ -243,12 +212,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'load_draft') {
    ---------------------------------------------------------- */
 if (isset($_GET['action']) && $_GET['action'] === 'list_draft') {
     header('Content-Type: application/json');
-    $stmt = $pdo->prepare("SELECT id, transaction_code, customer_name, total, created_at 
-                           FROM transactions 
-                           WHERE user_id=? AND status='draft' 
-                           ORDER BY created_at DESC");
-    $stmt->execute([$user['id']]);
-    $drafts = $stmt->fetchAll();
+    $drafts = supabase_rows($client, 'transactions', array(
+        'select' => 'id,transaction_code,customer_name,total,created_at',
+        'user_id' => 'eq.' . (int)$user['id'],
+        'status' => 'eq.draft',
+        'order' => 'created_at.desc',
+    ));
     echo json_encode(['ok'=>true, 'drafts'=>$drafts]);
     exit;
 }
@@ -263,9 +232,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'hapus_draft' && $_SERVER['REQ
         echo json_encode(['ok'=>false,'msg'=>'ID draft tidak valid.']);
         exit;
     }
-    $stmt = $pdo->prepare("DELETE FROM transactions WHERE id=? AND user_id=? AND status='draft'");
-    $stmt->execute([$draft_id, $user['id']]);
-    if ($stmt->rowCount() > 0) {
+    $deleted = $client->delete('transactions', array(
+        'id' => 'eq.' . $draft_id,
+        'user_id' => 'eq.' . (int)$user['id'],
+        'status' => 'eq.draft',
+    ));
+    if ($deleted) {
         echo json_encode(['ok'=>true]);
     } else {
         echo json_encode(['ok'=>false,'msg'=>'Draft tidak ditemukan atau sudah diproses.']);
@@ -276,16 +248,29 @@ if (isset($_GET['action']) && $_GET['action'] === 'hapus_draft' && $_SERVER['REQ
 /* ----------------------------------------------------------
    DATA AWAL: produk + kategori
    ---------------------------------------------------------- */
-$categories = $pdo->query("SELECT id,name FROM categories ORDER BY name")->fetchAll();
-
-$products   = $pdo->query(
-    "SELECT p.id, p.name, p.price, p.stock, p.category_id, c.name AS cat_name
-     FROM products p LEFT JOIN categories c ON c.id=p.category_id
-     WHERE p.status=1 ORDER BY c.name, p.name"
-)->fetchAll();
+$categories = supabase_rows($client, 'categories', array(
+    'select' => 'id,name',
+    'order' => 'name.asc',
+));
+$categoryNames = array();
+foreach ($categories as $category) $categoryNames[(int)$category['id']] = $category['name'];
+$products = supabase_rows($client, 'products', array(
+    'select' => 'id,name,price,stock,category_id',
+    'status' => 'eq.1',
+));
+foreach ($products as &$product) {
+    $product['cat_name'] = isset($categoryNames[(int)$product['category_id']])
+        ? $categoryNames[(int)$product['category_id']]
+        : '';
+}
+unset($product);
+usort($products, function ($a, $b) {
+    $categoryComparison = strcasecmp($a['cat_name'], $b['cat_name']);
+    return $categoryComparison !== 0 ? $categoryComparison : strcasecmp($a['name'], $b['name']);
+});
 
 /* Diskon yang sedang berlaku (dihitung di server) */
-$discMap = discount_active_map($pdo);
+$discMap = discount_active_map($client);
 
 /* Inisial 2 huruf untuk avatar + harga setelah diskon */
 foreach ($products as &$p) {

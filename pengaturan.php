@@ -3,7 +3,8 @@ require_once __DIR__ . '/includes/auth.php';
 require_login();
 require_role('admin');
 
-$pdo = getDbConnection();
+$client = getSupabaseClient();
+$user = current_user();
 
 $saved = $savedTarget = $savedUser = '';
 $error = '';
@@ -22,8 +23,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 'receipt_footer' => trim($_POST['receipt_footer'] ?? ''),
             ];
             if (!$fields['store_name']) { $error = 'Nama toko wajib diisi.'; break; }
-            $pdo->prepare("UPDATE store_settings SET store_name=?,address=?,phone=?,receipt_footer=? WHERE id=1")
-                ->execute(array_values($fields));
+            $client->update('store_settings', array('id' => 'eq.1'), $fields, 'return=minimal');
             $saved = 'Profil toko berhasil disimpan.';
             break;
 
@@ -31,10 +31,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $daily   = (float)str_replace(['.',',' ],['',''], $_POST['target_daily']   ?? '0');
             $weekly  = (float)str_replace(['.',',' ],['',''], $_POST['target_weekly']  ?? '0');
             $monthly = (float)str_replace(['.',',' ],['',''], $_POST['target_monthly'] ?? '0');
-            $upsert  = $pdo->prepare("INSERT INTO sales_targets (target_type,target_amount) VALUES(?,?) ON DUPLICATE KEY UPDATE target_amount=VALUES(target_amount)");
-            $upsert->execute(['daily',   $daily]);
-            $upsert->execute(['weekly',  $weekly]);
-            $upsert->execute(['monthly', $monthly]);
+            foreach (array(
+                'daily' => $daily,
+                'weekly' => $weekly,
+                'monthly' => $monthly,
+            ) as $type => $amount) {
+                supabase_upsert_one($client, 'sales_targets', array(
+                    'target_type' => $type,
+                    'target_amount' => $amount,
+                    'updated_at' => date('c'),
+                ), 'target_type');
+            }
             $savedTarget = 'Target penjualan berhasil disimpan.';
             break;
 
@@ -46,11 +53,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $role  = in_array($_POST['new_role']??'', ['admin','kasir']) ? $_POST['new_role'] : 'kasir';
             if (!$name||!$uname||strlen($pass)<6) { $error = 'Lengkapi data user (password minimal 6 karakter).'; break; }
             try {
-                $pdo->prepare("INSERT INTO users (name,username,password,role) VALUES(?,?,?,?)")
-                    ->execute([$name,$uname,password_hash($pass,PASSWORD_DEFAULT),$role]);
+                supabase_insert_one($client, 'users', array(
+                    'name' => $name,
+                    'username' => $uname,
+                    'password' => password_hash($pass, PASSWORD_DEFAULT),
+                    'role' => $role,
+                ));
                 $savedUser = 'User "'.$uname.'" berhasil ditambahkan.';
-            } catch(\PDOException $e) {
-                $error = 'Username sudah dipakai.';
+            } catch (RuntimeException $e) {
+                if (strpos($e->getMessage(), 'HTTP 409') !== false) {
+                    $error = 'Username sudah dipakai.';
+                } else {
+                    throw $e;
+                }
             }
             break;
 
@@ -59,19 +74,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $uid    = (int)($_POST['uid'] ?? 0);
             $status = (int)($_POST['status'] ?? 0);
             if ($uid === $user['id']) { $error = 'Tidak bisa menonaktifkan akun sendiri.'; break; }
-            $pdo->prepare("UPDATE users SET status=? WHERE id=?")->execute([$status ? 0 : 1, $uid]);
+            $client->update(
+                'users',
+                array('id' => 'eq.' . $uid),
+                array('status' => $status ? 0 : 1),
+                'return=minimal'
+            );
             break;
     }
 }
 
-$settings = $pdo->query("SELECT * FROM store_settings LIMIT 1")->fetch();
-$targets  = $pdo->query("SELECT target_type, target_amount FROM sales_targets")->fetchAll(PDO::FETCH_KEY_PAIR);
-$users    = $pdo->query("SELECT id,name,username,role,status,created_at FROM users ORDER BY role,name")->fetchAll();
+$settings = supabase_first($client, 'store_settings', array('select' => '*'));
+$targetRows = supabase_rows($client, 'sales_targets', array('select' => 'target_type,target_amount'));
+$targets = array();
+foreach ($targetRows as $targetRow) $targets[$targetRow['target_type']] = $targetRow['target_amount'];
+$users = supabase_rows($client, 'users', array(
+    'select' => 'id,name,username,role,status,created_at',
+    'order' => 'role.asc,name.asc',
+));
 
 $pageTitle    = 'Pengaturan';
 $pageSubtitle = 'Profil toko, target penjualan, manajemen user';
 $activePage   = 'pengaturan';
-$user         = current_user();
 
 function rp($n){ return 'Rp '.number_format((float)$n,0,',','.'); }
 ?>

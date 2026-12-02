@@ -27,14 +27,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($modalAwal < 0) {
         $error = 'Modal awal tidak boleh negatif.';
     } else {
-        $pdo = getDbConnection();
+        $client = getSupabaseClient();
         try {
-            $stmt = $pdo->prepare("INSERT INTO cash_sessions (user_id, tanggal, modal_awal, catatan, status)
-                                    VALUES (?, CURDATE(), ?, ?, 'open')");
-            $stmt->execute([$user['id'], $modalAwal, $catatan !== '' ? $catatan : null]);
+            supabase_insert_one($client, 'cash_sessions', array(
+                'user_id' => (int)$user['id'],
+                'tanggal' => date('Y-m-d'),
+                'modal_awal' => $modalAwal,
+                'catatan' => $catatan !== '' ? $catatan : null,
+                'status' => 'open',
+            ));
             header('Location: dashboard.php');
             exit;
-        } catch (PDOException $e) {
+        } catch (Throwable $e) {
             // Kemungkinan unique constraint (user_id, tanggal) — race condition / sudah diisi
             $error = 'Modal awal untuk hari ini sudah pernah diisi, atau terjadi kesalahan. Silakan refresh halaman.';
         }
